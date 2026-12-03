@@ -20,6 +20,7 @@ enum SpeakerCheck {
         checkRequest()
         checkFailure()
         checkDecoder()
+        checkPlayback()
         exit(failures == 0 ? 0 : 1)
     }
 
@@ -112,6 +113,44 @@ enum SpeakerCheck {
         var failure: Voice.Failure?
         do { _ = try decode(Data(String(repeating: "<html>not audio</html>", count: 50).utf8), piece: 800) } catch { failure = error }
         expect(failure == .decode("no MP3 frames"), "bytes that hold no MP3 frame fail at the end, got \(String(describing: failure))")
+    }
+
+    static func checkPlayback() {
+        print("playback")
+        var playback = Voice.Playback()
+        let filling = (0..<5).map { _ in playback.scheduled(2304) }
+        expect(filling == [nil, nil, nil, nil, nil], "11520 queued frames do not start playback, got \(filling)")
+        let crossing = playback.scheduled(2304)
+        expect(crossing == .play, "the buffer that brings the queue to 13824 frames starts playback, got \(String(describing: crossing))")
+        expect(playback.scheduled(2304) == nil, "more audio while playing needs no action")
+
+        playback.played(16_128)
+        let dry = playback.scheduled(2304)
+        expect(dry == .pause && playback.stalls == 1, "audio after the queue drained mid-stream pauses first and counts one stall, got \(String(describing: dry)) stalls=\(playback.stalls)")
+        let refilling = (0..<4).map { _ in playback.scheduled(2304) }
+        expect(refilling == [nil, nil, nil, nil] && playback.stalls == 1, "the pause holds through 11520 frames with no second stall, got \(refilling) stalls=\(playback.stalls)")
+        let resumed = playback.scheduled(2304)
+        expect(resumed == .play, "13824 queued frames resume playback, got \(String(describing: resumed))")
+
+        let ended = playback.ended()
+        playback.played(13_824)
+        expect(ended == nil && playback.stalls == 1 && playback.queued == 0, "the drain after the stream ends is no stall, got \(String(describing: ended)) stalls=\(playback.stalls) queued=\(playback.queued)")
+
+        var edge = Voice.Playback()
+        let boundary = [edge.scheduled(11_999), edge.scheduled(1)]
+        expect(boundary == [nil, .play], "11999 frames wait and the 12000th starts playback, got \(boundary)")
+
+        var short = Voice.Playback()
+        let early = [short.scheduled(4000), short.scheduled(4000)]
+        let shortEnd = short.ended()
+        expect(early == [nil, nil] && shortEnd == .play, "an answer of 8000 frames plays when the stream ends, got \(early) then \(String(describing: shortEnd))")
+
+        var cut = Voice.Playback()
+        _ = (0..<6).map { _ in cut.scheduled(2304) }
+        cut.played(13_824)
+        _ = cut.scheduled(2304)
+        let cutEnd = cut.ended()
+        expect(cutEnd == .play && cut.stalls == 1, "a stream that ends during a rebuffer plays what it has, got \(String(describing: cutEnd)) stalls=\(cut.stalls)")
     }
 
     static func live() async {

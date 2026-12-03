@@ -56,6 +56,43 @@ nonisolated enum Voice {
         return .refused(status: status, detail: detail)
     }
 
+    struct Playback: Equatable, Sendable {
+        enum Phase: Equatable, Sendable { case filling, playing }
+        enum Action: Equatable, Sendable { case play, pause }
+
+        static let headStart = sampleRate / 2
+
+        private(set) var phase = Phase.filling
+        private(set) var queued = 0
+        private(set) var stalls = 0
+
+        // Called before the frames go to the player: a player left running dry would start them at once.
+        mutating func scheduled(_ frames: Int) -> Action? {
+            var action: Action?
+            if phase == .playing && queued == 0 {
+                phase = .filling
+                stalls += 1
+                action = .pause
+            }
+            queued += frames
+            if phase == .filling && queued >= Self.headStart {
+                phase = .playing
+                action = .play
+            }
+            return action
+        }
+
+        mutating func played(_ frames: Int) {
+            queued -= frames
+        }
+
+        mutating func ended() -> Action? {
+            guard phase == .filling else { return nil }
+            phase = .playing
+            return .play
+        }
+    }
+
     final class Decoder {
         private var stream: AudioFileStreamID?
         private var converter: AVAudioConverter?
@@ -169,12 +206,6 @@ final class Speaker {
     // About 0.1 s of the 64 kbps stream, so the first sound waits on little.
     private static let chunk = 800
 
-    private nonisolated struct Playback: Sendable {
-        var pending = 0
-        var streaming = true
-        var stalls = 0
-    }
-
     private let endpoint: Voice.Endpoint
     private let urlSession: URLSession
     private let engine = AVAudioEngine()
@@ -204,22 +235,12 @@ final class Speaker {
             }
             let decoder = try Voice.Decoder()
             let (played, playedFinish) = AsyncStream.makeStream(of: Void.self)
-            let playback = OSAllocatedUnfairLock(initialState: Playback())
+            let playback = OSAllocatedUnfairLock(initialState: Voice.Playback())
             var scheduled = 0
             var pending = Data()
-            func schedule(_ buffers: [AVAudioPCMBuffer]) throws {
-                guard !Task.isCancelled else { throw CancellationError() }
-                for buffer in buffers {
-                    playback.withLock { $0.pending += 1 }
-                    player.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { _ in
-                        playback.withLock {
-                            $0.pending -= 1
-                            if $0.pending == 0 && $0.streaming { $0.stalls += 1 }
-                        }
-                        playedFinish.yield()
-                    }
-                    scheduled += 1
-                    frames += Int(buffer.frameLength)
+            func perform(_ action: Voice.Playback.Action?) throws {
+                switch action {
+                case .play:
                     if first == nil {
                         first = ms()
                         do {
@@ -227,8 +248,25 @@ final class Speaker {
                         } catch {
                             throw Voice.Failure.output(error.localizedDescription)
                         }
-                        player.play()
                     }
+                    player.play()
+                case .pause:
+                    player.pause()
+                case nil:
+                    break
+                }
+            }
+            func schedule(_ buffers: [AVAudioPCMBuffer]) throws {
+                guard !Task.isCancelled else { throw CancellationError() }
+                for buffer in buffers {
+                    let length = Int(buffer.frameLength)
+                    try perform(playback.withLock { $0.scheduled(length) })
+                    player.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { _ in
+                        playback.withLock { $0.played(length) }
+                        playedFinish.yield()
+                    }
+                    scheduled += 1
+                    frames += length
                 }
             }
             for try await byte in stream {
@@ -240,7 +278,7 @@ final class Speaker {
             }
             try schedule(decoder.feed(pending))
             try schedule(decoder.finish())
-            playback.withLock { $0.streaming = false }
+            try perform(playback.withLock { $0.ended() })
             stalls = playback.withLock(\.stalls)
             for await _ in played.prefix(scheduled) {}
         } catch {
