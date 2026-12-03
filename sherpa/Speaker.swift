@@ -77,6 +77,12 @@ nonisolated enum Voice {
 final class Speaker {
     private static let chunk = Voice.bytesPerSecond / 10
 
+    private nonisolated struct Playback: Sendable {
+        var pending = 0
+        var streaming = true
+        var stalls = 0
+    }
+
     private let endpoint: Voice.Endpoint
     private let urlSession: URLSession
     private let engine = AVAudioEngine()
@@ -95,6 +101,7 @@ final class Speaker {
         logger.notice("voice asking utterance=\(utterance) chars=\(text.count)")
         var first: Int?
         var bytes = 0
+        var stalls = 0
         do {
             let request = try Voice.request(text, to: endpoint)
             let (stream, response) = try await urlSession.bytes(for: request)
@@ -104,11 +111,19 @@ final class Speaker {
                 throw Voice.failure(status: status, body: body)
             }
             let (played, playedFinish) = AsyncStream.makeStream(of: Void.self)
+            let playback = OSAllocatedUnfairLock(initialState: Playback())
             var scheduled = 0
             var pending = Data()
             func schedule(_ pcm: Data) throws {
                 guard !Task.isCancelled else { throw CancellationError() }
-                player.scheduleBuffer(Voice.buffer(pcm), completionCallbackType: .dataPlayedBack) { _ in playedFinish.yield() }
+                playback.withLock { $0.pending += 1 }
+                player.scheduleBuffer(Voice.buffer(pcm), completionCallbackType: .dataPlayedBack) { _ in
+                    playback.withLock {
+                        $0.pending -= 1
+                        if $0.pending == 0 && $0.streaming { $0.stalls += 1 }
+                    }
+                    playedFinish.yield()
+                }
                 scheduled += 1
                 bytes += pcm.count
                 if first == nil {
@@ -129,6 +144,8 @@ final class Speaker {
                 }
             }
             if pending.count >= 2 { try schedule(pending.dropLast(pending.count % 2)) }
+            playback.withLock { $0.streaming = false }
+            stalls = playback.withLock(\.stalls)
             for await _ in played.prefix(scheduled) {}
         } catch {
             if !Task.isCancelled {
@@ -152,7 +169,7 @@ final class Speaker {
         player.stop()
         engine.stop()
         if let first {
-            logger.notice("voice spoke utterance=\(utterance) first=\(first) ms=\(ms()) audio=\(String(format: "%.3f", Double(bytes) / Double(Voice.bytesPerSecond)), privacy: .public)")
+            logger.notice("voice spoke utterance=\(utterance) first=\(first) ms=\(ms()) audio=\(String(format: "%.3f", Double(bytes) / Double(Voice.bytesPerSecond)), privacy: .public) stalls=\(stalls)")
         }
     }
 }
