@@ -28,6 +28,8 @@ func scenario() -> Scenario {
         .flatMap { Scenario(rawValue: $0.trimmingCharacters(in: .whitespacesAndNewlines)) } ?? .ok
 }
 
+let silence = try Data(contentsOf: URL(fileURLWithPath: "scripts/fixtures/silence-24k.mp3"))
+
 setvbuf(stdout, nil, _IOLBF, 0)
 let queue = DispatchQueue(label: "fake-voice")
 nonisolated(unsafe) var saved = 0
@@ -81,7 +83,7 @@ final class Exchange {
         }
         guard headers["content-type"] == "application/json",
               let fields = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
-              fields["encoding"] as? String == "pcm_s16le", fields["sample_rate"] as? Int == 24_000
+              fields["encoding"] as? String == "mp3"
         else {
             return whole("400 Bad Request", errorBody("invalid_request", "bad content type or body"))
         }
@@ -89,11 +91,11 @@ final class Exchange {
         let saving = ["authorization": headers["authorization"] ?? "", "body": fields] as [String: Any]
         try! JSONSerialization.data(withJSONObject: saving, options: [.sortedKeys]).write(to: requests.appending(path: "\(saved).json"))
         print("request \(saved) \(body.count) bytes")
-        let silence = switch scenario() {
-        case .ok: Data(count: 24_000)
-        case .long: Data(count: 384_000)
+        let copies = switch scenario() {
+        case .ok: 1
+        case .long: 16
         }
-        return whole("200 OK", silence, type: "audio/pcm;rate=24000;channels=1")
+        return whole("200 OK", Data(repeatElement(silence, count: copies).joined()), type: "audio/mpeg")
     }
 }
 
